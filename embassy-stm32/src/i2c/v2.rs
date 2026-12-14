@@ -994,9 +994,33 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
         if isr.nackf() {
             trace!("NACK triggered during DMA.");
             regs.icr().write(|w| w.set_nackcf(true));
-            // NACK is followed by an automatic STOP; wait and clear STOPCF so a
-            // subsequent blocking `wait_stop` does not see a stale flag.
-            let _ = self.wait_stop_async(timeout).await;
+            // NACK is followed by an automatic STOP; wait for STOPF via STOPIE
+            // (not the timer poll) and clear STOPCF so a subsequent blocking
+            // `wait_stop` does not see a stale flag. Re-arm STOPIE on Pending
+            // because `on_interrupt` clears it on every IRQ.
+            let _stopie_guard = OnDrop::new(|| {
+                critical_section::with(|_| {
+                    regs.cr1().modify(|w| w.set_stopie(false));
+                });
+            });
+            let _ = timeout
+                .with(poll_fn(|cx| {
+                    self.state.waker.register(cx.waker());
+                    if regs.isr().read().stopf() {
+                        Poll::Ready(Ok::<(), Error>(()))
+                    } else {
+                        critical_section::with(|_| {
+                            regs.cr1().modify(|w| w.set_stopie(true));
+                        });
+                        if regs.isr().read().stopf() {
+                            Poll::Ready(Ok(()))
+                        } else {
+                            Poll::Pending
+                        }
+                    }
+                }))
+                .await;
+            regs.icr().write(|w| w.set_stopcf(true));
             self.flush_txdr();
             Error::Nack
         } else if isr.berr() {
@@ -1032,6 +1056,9 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
 
         if first_slice && !restart {
             self.wait_bus_free(timeout).await?;
+            // Clear any leftover STOPF from a previous AUTOEND transfer so an
+            // error-path STOP wait only matches the STOP of this transfer.
+            self.info.regs.icr().write(|w| w.set_stopcf(true));
         }
 
         let dma_transfer = unsafe {
@@ -1164,6 +1191,9 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
 
         if !restart {
             self.wait_bus_free(timeout).await?;
+            // Clear any leftover STOPF from a previous AUTOEND transfer so an
+            // error-path STOP wait only matches the STOP of this transfer.
+            self.info.regs.icr().write(|w| w.set_stopcf(true));
         }
 
         let dma_transfer = unsafe {
@@ -1578,6 +1608,9 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
 
         if !restart {
             self.wait_bus_free(timeout).await?;
+            // Clear any leftover STOPF from a previous AUTOEND transfer so an
+            // error-path STOP wait only matches the STOP of this transfer.
+            self.info.regs.icr().write(|w| w.set_stopcf(true));
         }
 
         let dma_transfer = unsafe {
