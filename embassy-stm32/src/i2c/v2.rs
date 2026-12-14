@@ -1,9 +1,10 @@
 use core::cmp;
-use core::future::poll_fn;
+use core::future::{Future, poll_fn};
 use core::task::Poll;
 
 use config::{Address, OA2, OwnAddresses};
 use embassy_embedded_hal::SetConfig;
+use embassy_futures::select::{Either, select};
 use embassy_hal_internal::drop::OnDrop;
 use embedded_hal_1::i2c::Operation;
 use mode::{Master, MultiMaster};
@@ -937,6 +938,86 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
         Ok(())
     }
 
+    /// Race a DMA transfer future against I2C error flags (`NACKF`, `BERR`,
+    /// `ARLO`, `OVR`).
+    ///
+    /// A NACK (e.g. an absent slave on a `read()` probe) stops the peripheral
+    /// from requesting DMA transfers, so awaiting the DMA transfer alone stalls
+    /// until the outer timeout expires (`Error::Timeout`). Re-arms `NACKIE` and
+    /// `ERRIE` because `on_interrupt` clears them on every IRQ. On error,
+    /// `select` drops `dma_transfer` (stopping the DMA channel) before returning
+    /// `Err(isr)` so the caller can run [`Self::handle_dma_error_async`].
+    async fn race_dma_with_errors<T>(
+        info: &'static Info,
+        state: &'static State,
+        dma_transfer: impl Future<Output = T>,
+    ) -> Result<T, i2c::regs::Isr> {
+        let regs = info.regs;
+        critical_section::with(|_| {
+            regs.cr1().modify(|w| {
+                w.set_nackie(true);
+                w.set_errie(true);
+            });
+        });
+        let _irq_guard = OnDrop::new(|| {
+            critical_section::with(|_| {
+                regs.cr1().modify(|w| {
+                    w.set_nackie(false);
+                    w.set_errie(false);
+                });
+            });
+        });
+
+        match select(
+            dma_transfer,
+            poll_fn(|cx| {
+                state.waker.register(cx.waker());
+                let isr = regs.isr().read();
+                if isr.nackf() || isr.berr() || isr.arlo() || isr.ovr() {
+                    Poll::Ready(isr)
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        {
+            Either::First(result) => Ok(result),
+            Either::Second(isr) => Err(isr),
+        }
+    }
+
+    /// Async flag cleanup after [`Self::race_dma_with_errors`] catches an error
+    /// and drops the DMA transfer.
+    async fn handle_dma_error_async(&self, isr: i2c::regs::Isr, timeout: Timeout) -> Error {
+        let regs = self.info.regs;
+        if isr.nackf() {
+            trace!("NACK triggered during DMA.");
+            regs.icr().write(|w| w.set_nackcf(true));
+            // NACK is followed by an automatic STOP; wait and clear STOPCF so a
+            // subsequent blocking `wait_stop` does not see a stale flag.
+            let _ = self.wait_stop_async(timeout).await;
+            self.flush_txdr();
+            Error::Nack
+        } else if isr.berr() {
+            trace!("BERR triggered during DMA.");
+            regs.icr().write(|w| w.set_berrcf(true));
+            self.flush_txdr();
+            self.soft_reset();
+            Error::Bus
+        } else if isr.arlo() {
+            trace!("ARLO triggered during DMA.");
+            regs.icr().write(|w| w.set_arlocf(true));
+            self.flush_txdr();
+            self.soft_reset();
+            Error::Arbitration
+        } else {
+            trace!("OVR triggered during DMA.");
+            regs.icr().write(|w| w.set_ovrcf(true));
+            Error::Overrun
+        }
+    }
+
     async fn write_dma_internal(
         &mut self,
         address: Address,
@@ -1056,7 +1137,9 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
         })
         .await?;
 
-        dma_transfer.await;
+        if let Err(isr) = Self::race_dma_with_errors(self.info, self.state, dma_transfer).await {
+            return Err(self.handle_dma_error_async(isr, timeout).await);
+        }
 
         // Always wait for TC after DMA completes - needed for consecutive buffers
         self.wait_tc(timeout)?;
@@ -1174,7 +1257,9 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
         })
         .await?;
 
-        dma_transfer.await;
+        if let Err(isr) = Self::race_dma_with_errors(self.info, self.state, dma_transfer).await {
+            return Err(self.handle_dma_error_async(isr, timeout).await);
+        }
         drop(on_drop);
 
         Ok(())
@@ -1586,7 +1671,9 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
         })
         .await?;
 
-        dma_transfer.await;
+        if let Err(isr) = Self::race_dma_with_errors(self.info, self.state, dma_transfer).await {
+            return Err(self.handle_dma_error_async(isr, timeout).await);
+        }
         drop(on_drop);
 
         Ok(())
