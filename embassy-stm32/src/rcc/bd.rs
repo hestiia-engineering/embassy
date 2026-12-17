@@ -373,10 +373,26 @@ impl LsConfig {
             while !bdcr().read().lsesysrdy() {}
         }
 
+        let effective_rtc_clk = |configured: Option<Hertz>| {
+            #[cfg(not(rcc_n6))]
+            {
+                match bdcr().read().rtcsel() {
+                    RtcClockSource::Lsi => Some(LSI_FREQ),
+                    RtcClockSource::Lse => Some(self.lse.map_or(Hertz(32_768), |c| c.frequency)),
+                    RtcClockSource::Disable => None,
+                    _ => configured,
+                }
+            }
+            #[cfg(rcc_n6)]
+            {
+                configured
+            }
+        };
+
         // if configuration is OK, we're done.
         if ok {
             trace!("BDCR ok: {:08x}", bdcr().read().0);
-            return rtc_clk;
+            return effective_rtc_clk(rtc_clk);
         }
 
         // If not OK, reset backup domain and configure it.
@@ -502,6 +518,8 @@ impl LsConfig {
                 crate::pac::RCC.apb4lenr().modify(|w| w.set_rtcen(true))
             }
         }
+
+        let rtc_clk = effective_rtc_clk(rtc_clk);
 
         // The F1 RTC prescaler is in the backup domain too. Writing it restarts the current second, so it is
         // only set here, together with the RTC clock.
