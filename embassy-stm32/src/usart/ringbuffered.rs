@@ -8,11 +8,8 @@ use embassy_futures::select::{Either, select};
 use embedded_io_async::ReadReady;
 
 #[cfg(not(any(usart_v3, usart_v4)))]
-use super::rdr;
-use super::{
-    Config, ConfigError, Error, Info, State, UartRx, UsartWord, clear_interrupt_flags, flush, reconfigure,
-    set_baudrate, sr,
-};
+use super::{clear_interrupt_flags, rdr};
+use super::{Config, ConfigError, Error, Info, State, UartRx, UsartWord, flush, reconfigure, set_baudrate, sr};
 use crate::dma::{ReadableRingBuffer, RingBufferError, RingBufferTableSlot};
 use crate::gpio::Flex;
 use crate::interrupt::InterruptExt;
@@ -169,20 +166,21 @@ impl<'d, W: UsartWord> RingBufferedUartRx<'d, W> {
         self.ring_buf.start();
 
         let r = self.info.regs;
-        // clear all interrupts and DMA Rx Request
+        #[cfg(any(usart_v3, usart_v4))]
+        if !r.cr3().read().dmar() {
+            r.rqr().write(|w| w.set_rxfrq(true));
+            super::clear_rx_flags(r, sr(r).read());
+        }
+        r.cr3().modify(|w| {
+            w.set_dmar(true);
+        });
         r.cr1().modify(|w| {
-            // use RXNE only when returning reads early
             w.set_rxneie(self.state.eager_reads.load(Ordering::Relaxed) > 0);
-            // enable parity interrupt if not ParityNone
             w.set_peie(w.pce());
-            // enable idle line interrupt
             w.set_idleie(true);
         });
         r.cr3().modify(|w| {
-            // enable Error Interrupt: (Frame error, Noise error, Overrun error)
             w.set_eie(true);
-            // enable DMA Rx Request
-            w.set_dmar(true);
         });
     }
 
@@ -406,11 +404,14 @@ fn check_idle_and_errors(r: Regs) -> Result<(bool, bool), Error> {
     let sr = sr(r).read();
 
     #[cfg(not(any(usart_v3, usart_v4)))]
-    unsafe {
-        // This read also clears the error and idle interrupt flags on v1 (TODO and v2?)
-        rdr(r).read_volatile()
-    };
-    clear_interrupt_flags(r, sr);
+    {
+        unsafe {
+            rdr(r).read_volatile()
+        };
+        clear_interrupt_flags(r, sr);
+    }
+    #[cfg(any(usart_v3, usart_v4))]
+    super::clear_rx_flags(r, sr);
 
     if sr.pe() {
         Err(Error::Parity)
@@ -422,7 +423,11 @@ fn check_idle_and_errors(r: Regs) -> Result<(bool, bool), Error> {
         Err(Error::Overrun)
     } else {
         r.cr1().modify(|w| w.set_idleie(true));
-        Ok((sr.idle(), sr.tc()))
+        #[cfg(any(usart_v3, usart_v4))]
+        let tc = false;
+        #[cfg(not(any(usart_v3, usart_v4)))]
+        let tc = sr.tc();
+        Ok((sr.idle(), tc))
     }
 }
 
