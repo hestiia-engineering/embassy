@@ -1958,7 +1958,8 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
                     };
 
                     // We need a custom DMA read that respects our stop mode
-                    self.read_dma_group_internal(address, buffer, restart, stop_mode, timeout)
+                    timeout
+                        .with(self.read_dma_group_internal(address, buffer, restart, stop_mode, timeout))
                         .await?;
                     is_first_in_group = false;
                 } else {
@@ -1969,11 +1970,12 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
                         Stop::Software
                     };
 
-                    self.read_dma_group_internal(
-                        address, buffer, false, // no restart for subsequent buffers in same group
-                        stop_mode, timeout,
-                    )
-                    .await?;
+                    timeout
+                        .with(self.read_dma_group_internal(
+                            address, buffer, false, // no restart for subsequent buffers in same group
+                            stop_mode, timeout,
+                        ))
+                        .await?;
                 }
             }
         }
