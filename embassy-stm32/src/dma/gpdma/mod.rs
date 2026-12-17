@@ -699,22 +699,7 @@ impl<'d> Channel<'d> {
         // The reset is effective when the channel is in steady state, meaning one of the following:
         // - active channel in suspended state (GPDMA_CxSR.SUSPF = 1 and GPDMA_CxSR.IDLEF = GPDMA_CxCR.EN = 1)
         // - channel in disabled state (GPDMA_CxSR.IDLEF = 1 and GPDMA_CxCR.EN = 0).
-        if ch.cr().read().en() {
-            ch.cr().modify(|w| w.set_susp(true));
-            while !ch.sr().read().suspf() {}
-        }
-        ch.cr().write(|w| w.set_reset(true));
-
-        ch.fcr().write(|w| {
-            // Clear all irqs
-            w.set_dtef(true);
-            w.set_htf(true);
-            w.set_suspf(true);
-            w.set_tcf(true);
-            w.set_tof(true);
-            w.set_ulef(true);
-            w.set_usef(true);
-        });
+        self.request_reset();
         ch.llr().write(|_| {}); // no linked list
 
         match info.dma {
@@ -847,22 +832,7 @@ impl<'d> Channel<'d> {
         // The reset is effective when the channel is in steady state, meaning one of the following:
         // - active channel in suspended state (GPDMA_CxSR.SUSPF = 1 and GPDMA_CxSR.IDLEF = GPDMA_CxCR.EN = 1)
         // - channel in disabled state (GPDMA_CxSR.IDLEF = 1 and GPDMA_CxCR.EN = 0).
-        if ch.cr().read().en() {
-            ch.cr().modify(|w| w.set_susp(true));
-            while !ch.sr().read().suspf() {}
-        }
-        ch.cr().write(|w| w.set_reset(true));
-
-        ch.fcr().write(|w| {
-            // Clear all irqs
-            w.set_dtef(true);
-            w.set_htf(true);
-            w.set_suspf(true);
-            w.set_tcf(true);
-            w.set_tof(true);
-            w.set_ulef(true);
-            w.set_usef(true);
-        });
+        self.request_reset();
         ch.lbar().write(|reg| reg.set_lba(base_address));
 
         // Empty LLI0.
@@ -936,6 +906,7 @@ impl<'d> Channel<'d> {
         let info = self.info();
         let ch = info.dma.ch(info.num);
 
+        ch.fcr().write(|w| w.set_suspf(true));
         ch.cr().modify(|w| {
             w.set_susp(false);
             w.set_en(true);
@@ -943,13 +914,21 @@ impl<'d> Channel<'d> {
     }
 
     fn clear_flags(&self) {
+        self.clear_flags_inner(true);
+    }
+
+    fn clear_flags_except_suspf(&self) {
+        self.clear_flags_inner(false);
+    }
+
+    fn clear_flags_inner(&self, clear_suspf: bool) {
         let info = self.info();
         let ch = info.dma.ch(info.num);
 
         ch.fcr().write(|w| {
             w.set_dtef(true);
             w.set_htf(true);
-            w.set_suspf(true);
+            w.set_suspf(clear_suspf);
             w.set_tcf(true);
             w.set_tof(true);
             w.set_ulef(true);
@@ -966,7 +945,7 @@ impl<'d> Channel<'d> {
     fn pause_and_wait(&self) {
         self.request_pause();
         while self.is_running() {}
-        self.clear_flags();
+        self.clear_flags_except_suspf();
     }
 
     /// Resets the channel. The configuration is not preserved.
@@ -976,10 +955,18 @@ impl<'d> Channel<'d> {
         let info = self.info();
         let ch = info.dma.ch(info.num);
 
-        self.request_pause();
-        while self.is_running() {}
+        let cr = ch.cr().read();
+        if cr.en() {
+            let sr = ch.sr().read();
+            if cr.susp() && sr.idlef() && !sr.suspf() {
+                ch.cr().modify(|w| w.set_susp(false));
+            }
+            ch.cr().modify(|w| w.set_susp(true));
+            while !ch.sr().read().suspf() && ch.cr().read().en() {}
+        }
 
-        ch.cr().modify(|w| w.set_reset(true));
+        ch.cr().write(|w| w.set_reset(true));
+        while ch.cr().read().en() {}
         self.clear_flags();
     }
 

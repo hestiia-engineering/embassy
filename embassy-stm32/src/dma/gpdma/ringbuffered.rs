@@ -59,11 +59,16 @@ impl<'a> DmaCtrlImpl<'a> {
             let single_transfer_count = state.lli_state.transfer_count.load(Ordering::Relaxed) / lli_count;
             let current_remaining = self.channel.get_remaining_transfers() as usize;
 
-            // During LLI reload, BNDT can momentarily read as 0. In a critical section
-            // the ISR can't run, so lli_index is consistent with BNDT. If BNDT is 0,
-            // the LLI just completed. Treat it as 1 to avoid pos = cap which would
-            // double-count with the pending complete_count increment.
-            let current_remaining = current_remaining.max(1);
+            let current_remaining = if current_remaining == 0 {
+                let info = self.channel.info();
+                if info.dma.ch(info.num).sr().read().tcf() {
+                    1
+                } else {
+                    single_transfer_count
+                }
+            } else {
+                current_remaining
+            };
 
             (lli_count - lli_index - 1) * single_transfer_count + current_remaining
         } else {
