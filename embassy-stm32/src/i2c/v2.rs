@@ -1010,6 +1010,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
 
         if !restart {
             Self::wait_start_cleared_async(info, timeout).await?;
+            info.regs.icr().write(|w| w.set_stopcf(true));
         }
 
         // Set START and prepare to receive bytes into `buffer`.
@@ -1031,6 +1032,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
 
         if !restart {
             Self::wait_start_cleared_async(info, timeout).await?;
+            info.regs.icr().write(|w| w.set_stopcf(true));
         }
 
         // Set START and prepare to send `bytes`.
@@ -1059,7 +1061,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
     async fn reload_async(&self, length: usize, will_reload: bool, stop: Stop, timeout: Timeout) -> Result<(), Error> {
         assert!(length < 256 && length > 0);
 
-        self.info.regs.cr1().modify(|w| w.set_tcie(true));
+        self.info.regs.cr1().set_bits(|w| w.set_tcie(true));
         timeout
             .with(poll_fn(|cx| {
                 self.state.waker.register(cx.waker());
@@ -1067,12 +1069,15 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
                 match Self::error_flags(&isr) {
                     Err(e) => Poll::Ready(Err(e)),
                     Ok(()) if isr.tcr() || isr.tc() => Poll::Ready(Ok(())),
-                    Ok(()) => Poll::Pending,
+                    Ok(()) => {
+                        self.info.regs.cr1().set_bits(|w| w.set_tcie(true));
+                        Poll::Pending
+                    }
                 }
             }))
             .await?;
         Self::program_reload(self.info, length, will_reload, stop);
-        self.info.regs.cr1().modify(|w| w.set_tcie(true));
+        self.info.regs.cr1().set_bits(|w| w.set_tcie(true));
 
         Ok(())
     }
@@ -1089,6 +1094,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
                 if self.info.regs.isr().read().stopf() {
                     Poll::Ready(Ok(()))
                 } else {
+                    self.info.regs.cr1().set_bits(|w| w.set_stopie(true));
                     Poll::Pending
                 }
             }))
@@ -1100,17 +1106,30 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
         Ok(())
     }
 
+    async fn error_occurred_async(&self, isr: &i2c::regs::Isr, timeout: Timeout) -> Result<(), Error> {
+        if isr.nackf() {
+            trace!("NACK triggered.");
+            self.info.regs.icr().write(|reg| reg.set_nackcf(true));
+            let _ = self.wait_stop_async(timeout).await;
+            self.info.regs.icr().write(|reg| reg.set_stopcf(true));
+            self.flush_txdr();
+            return Err(Error::Nack);
+        }
+        self.error_occurred(isr, timeout)
+    }
+
     /// Async version of [`I2c::wait_tc`].
     ///
     /// The wait depends only on ISR flags (TC/TCR and the error flags), so it is woken
     /// by the I2C event/error interrupts (armed here) instead of polling, and bounded
     /// by `timeout`.
     async fn wait_tc_async(&self, timeout: Timeout) -> Result<(), Error> {
-        let _irq = self.info.regs.cr1().enable_interrupts(|w| {
+        let arm = |w: &mut i2c::regs::Cr1| {
             w.set_tcie(true);
             w.set_nackie(true);
             w.set_errie(true);
-        });
+        };
+        let _irq = self.info.regs.cr1().enable_interrupts(arm);
 
         let isr = timeout
             .with(poll_fn(|cx| {
@@ -1119,12 +1138,15 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
                 match Self::error_flags(&isr) {
                     Err(_) => Poll::Ready(Ok::<_, Error>(isr)),
                     Ok(()) if isr.tc() || isr.tcr() => Poll::Ready(Ok(isr)),
-                    Ok(()) => Poll::Pending,
+                    Ok(()) => {
+                        self.info.regs.cr1().set_bits(arm);
+                        Poll::Pending
+                    }
                 }
             }))
             .await?;
 
-        self.error_occurred(&isr, timeout)
+        self.error_occurred_async(&isr, timeout).await
     }
 
     /// Zero-length write (address probe): no data bytes, [`Stop::Software`] end mode.
@@ -1142,7 +1164,13 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
     async fn read_empty_async(&self, address: Address, restart: bool, timeout: Timeout) -> Result<(), Error> {
         Self::master_read_async(self.info, address, 0, Stop::Automatic, false, restart, timeout).await?;
         self.wait_stop_async(timeout).await?;
-        Ok(())
+        let isr = self.info.regs.isr().read();
+        if isr.nackf() {
+            self.info.regs.icr().write(|w| w.set_nackcf(true));
+            self.flush_txdr();
+            return Err(Error::Nack);
+        }
+        self.error_occurred(&isr, timeout)
     }
 
     /// Async version of [`I2c::drain_rxdr_until_stop`].
@@ -1203,7 +1231,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
                 }))
                 .await?;
 
-            self.error_occurred(&isr, timeout)?;
+            self.error_occurred_async(&isr, timeout).await?;
         }
     }
 
@@ -1220,10 +1248,11 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
         dma_transfer: impl Future<Output = T>,
         timeout: Timeout,
     ) -> Result<T, Error> {
-        let _irq = self.info.regs.cr1().enable_interrupts(|w| {
+        let arm = |w: &mut i2c::regs::Cr1| {
             w.set_nackie(true);
             w.set_errie(true);
-        });
+        };
+        let _irq = self.info.regs.cr1().enable_interrupts(arm);
 
         match select(
             dma_transfer,
@@ -1232,7 +1261,10 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
                 let isr = self.info.regs.isr().read();
                 match Self::error_flags(&isr) {
                     Err(_) => Poll::Ready(isr),
-                    Ok(()) => Poll::Pending,
+                    Ok(()) => {
+                        self.info.regs.cr1().set_bits(arm);
+                        Poll::Pending
+                    }
                 }
             }),
         )
@@ -1240,7 +1272,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
         {
             Either::First(result) => Ok(result),
             Either::Second(isr) => {
-                self.error_occurred(&isr, timeout)?;
+                self.error_occurred_async(&isr, timeout).await?;
                 unreachable!("error_occurred returns Err when any error flag is set")
             }
         }
@@ -1282,7 +1314,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
                 |isr| (isr.txis() || Self::error_flags(&isr).is_err()).then_some(isr),
             )
             .await;
-        self.error_occurred(&isr, timeout)
+        self.error_occurred_async(&isr, timeout).await
     }
 
     /// Master receive: sleeps until a byte is in RXDR.
@@ -1297,7 +1329,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
                 |isr| (isr.rxne() || Self::error_flags(&isr).is_err()).then_some(isr),
             )
             .await;
-        self.error_occurred(&isr, timeout)
+        self.error_occurred_async(&isr, timeout).await
     }
 
     /// Sends `chunk`, one byte per TXIS. The chunk must not exceed what NBYTES was programmed for.
@@ -1331,6 +1363,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
             w.set_errie(false);
         });
         regs.icr().write(|w| {
+            w.set_stopcf(true);
             w.set_nackcf(true);
             w.set_berrcf(true);
             w.set_arlocf(true);
@@ -1397,6 +1430,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
                 w.set_errie(false);
             });
             regs.icr().write(|w| {
+                w.set_stopcf(true);
                 w.set_nackcf(true);
                 w.set_berrcf(true);
                 w.set_arlocf(true);
@@ -1428,7 +1462,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
             .await?;
             // Arm TCIE for the first chunk; `reload_async` re-arms itself on every
             // subsequent round (on_interrupt disables TCIE when it wakes us).
-            self.info.regs.cr1().modify(|w| w.set_tcie(true));
+            self.info.regs.cr1().set_bits(|w| w.set_tcie(true));
         } else {
             self.reload_async(
                 total_len.min(255),
@@ -1473,7 +1507,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
                 }
 
                 // The interrupt handler disables STOPIE when it wakes us.
-                regs.cr1().modify(|w| w.set_stopie(true));
+                regs.cr1().set_bits(|w| w.set_stopie(true));
                 Poll::Pending
             })
             .await;
@@ -1526,6 +1560,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
                 w.set_errie(false);
             });
             regs.icr().write(|w| {
+                w.set_stopcf(true);
                 w.set_nackcf(true);
                 w.set_berrcf(true);
                 w.set_arlocf(true);
@@ -2028,6 +2063,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
                 w.set_errie(false);
             });
             regs.icr().write(|w| {
+                w.set_stopcf(true);
                 w.set_nackcf(true);
                 w.set_berrcf(true);
                 w.set_arlocf(true);
@@ -2986,7 +3022,7 @@ impl<'d> I2c<'d, Async, MultiMaster> {
                 |isr| (isr.rxne() || isr.stopf() || isr.addr() || Self::error_flags(&isr).is_err()).then_some(isr),
             )
             .await;
-        self.error_occurred(&isr, timeout)?;
+        self.error_occurred_async(&isr, timeout).await?;
 
         if isr.stopf() {
             if self.info.regs.isr().read().rxne() {
