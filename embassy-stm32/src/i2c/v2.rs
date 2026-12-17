@@ -1703,6 +1703,9 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
         let mut current = iter.next();
 
         while let Some(c) = current {
+            if !first {
+                timeout.check()?;
+            }
             let next = iter.next();
             let is_last = next.is_none();
 
@@ -1753,6 +1756,8 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
             timeout.with(fut).await?;
         }
 
+        timeout.check()?;
+
         if read.is_empty() {
             self.read_empty_async(address, true, timeout).await?;
         } else {
@@ -1783,6 +1788,9 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
         let mut is_first_group = true;
 
         while op_idx < operations.len() {
+            if !is_first_group {
+                timeout.check()?;
+            }
             // Determine the type of current group and find all consecutive operations of same type
             let is_read = matches!(operations[op_idx], Operation::Read(_));
             let group_start = op_idx;
@@ -1862,6 +1870,9 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
         // Send each buffer using DMA
         let num_buffers = write_buffers.len();
         for (idx, buffer) in write_buffers.iter().enumerate() {
+            if idx > 0 {
+                timeout.check()?;
+            }
             let is_first_buffer = idx == 0;
             let is_last_buffer = idx == num_buffers - 1;
 
@@ -1927,6 +1938,9 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
                 if buffer.is_empty() {
                     // Skip empty buffers
                     continue;
+                }
+                if !is_first_in_group {
+                    timeout.check()?;
                 }
 
                 let buf_len = buffer.len();

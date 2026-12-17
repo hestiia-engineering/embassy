@@ -75,9 +75,9 @@ impl Timeout {
         #[cfg(feature = "time")]
         {
             async move {
-                match embassy_futures::select::select(embassy_time::Timer::at(self.deadline), fut).await {
-                    embassy_futures::select::Either::First(_) => Err(TimeoutError.into()),
-                    embassy_futures::select::Either::Second(r) => r,
+                match embassy_futures::select::select(fut, embassy_time::Timer::at(self.deadline)).await {
+                    embassy_futures::select::Either::First(r) => r,
+                    embassy_futures::select::Either::Second(_) => Err(TimeoutError.into()),
                 }
             }
         }
