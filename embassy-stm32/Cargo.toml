@@ -281,6 +281,8 @@ default = ["rt"]
 
 ## Enable `stm32-metapac`'s `rt` feature
 rt = ["stm32-metapac/rt"]
+## Omit the default flash ECC `NonMaskableInt` handler so the application can define its own and call [`flash::on_nmi`](crate::flash::on_nmi).
+custom-nmi-handler = []
 test = ["embassy-time?/generic-queue-8"]
 
 ## Use [`defmt`](https://docs.rs/defmt/latest/defmt/) for logging

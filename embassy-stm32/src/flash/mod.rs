@@ -51,6 +51,8 @@ mod family;
 
 pub use asynch::InterruptHandler;
 pub use common::*;
+#[cfg(flash_ecc_nmi)]
+pub use ecc::on_nmi;
 #[cfg(flash_edata)]
 pub use edata::{EDATA_ERASE_SIZE, EDATA_WRITE_SIZE, Edata};
 #[cfg(eeprom)]
